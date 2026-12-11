@@ -1,26 +1,34 @@
 """
 PYRO — AI-Powered Wildfire Situational Awareness
-IBM AI Builders Challenge August 2026 · Advance Space Exploration with AI
+PYRO Watch · Research prototype
 
 Transforms real NASA FIRMS satellite thermal-anomaly detections into clear,
 explainable wildfire intelligence.
 """
 
 import os
+from html import escape
+import plotly.graph_objects as go
 import math
 import textwrap
-from datetime import datetime
+import json
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import re
 
 import pandas as pd
 import streamlit as st
 import folium
+from ml_analysis import analyze, cluster_color
 from streamlit_folium import st_folium
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Page config — must be first Streamlit call
 # ─────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="PYRO · Wildfire Situational Awareness",
+    page_title="PYRO Watch · Wildfire Situational Awareness",
     page_icon="🔥",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -42,6 +50,8 @@ st.markdown(
         background-color: #161b22;
         border-right: 1px solid #30363d;
     }
+    [data-testid="stSidebar"] [data-testid="stButton"] button { background: #b74716 !important; color: white !important; border: 1px solid #ff9a54 !important; width:100%; }
+    [data-testid="stSidebar"] [data-testid="stButton"] button p { color:white !important; }
     /* ---- headings ---- */
     h1, h2, h3, h4 { color: #e6edf3; }
     /* ---- metric cards ---- */
@@ -118,6 +128,8 @@ st.markdown(
     hr { border-color: #30363d; }
     /* ---- selectbox / slider labels ---- */
     label[data-testid="stWidgetLabel"] { color: #8b949e; font-size: 13px; }
+    [data-testid="stMetricLabel"], [data-testid="stCaptionContainer"], [data-testid="stRadio"] label, [data-testid="stWidgetLabel"] p {color:#e6edf3 !important;}
+    [data-testid="stAlert"] p, [data-testid="stSidebar"] [role="radiogroup"] p, [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {color:#e6edf3 !important;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -126,7 +138,7 @@ st.markdown(
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
-DATA_PATH = os.path.join("data", "nasa_firms.csv")
+DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "nasa_firms.csv")
 
 # ── Demo regions ─────────────────────────────────────────────────────────────
 # Each entry: (display_label, centre_lat, centre_lon, zoom, lat_min, lat_max, lon_min, lon_max)
@@ -228,6 +240,7 @@ def confidence_to_bucket(val) -> str:
     if val is None or (isinstance(val, float) and math.isnan(val)):
         return "unknown"
     s = str(val).strip().lower()
+    s = {"h":"high", "n":"nominal", "l":"low"}.get(s,s)
     if s in ("high", "nominal", "low"):
         return s
     try:
@@ -279,7 +292,9 @@ def format_time(raw_time) -> str:
 
 @st.cache_data(show_spinner=False)
 def load_data(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, low_memory=False)
+    return prepare_data(pd.read_csv(path, low_memory=False))
+
+def prepare_data(df):
     df = normalise_columns(df)
     # Ensure required columns exist
     for col in ("latitude", "longitude"):
@@ -292,6 +307,7 @@ def load_data(path: str) -> pd.DataFrame:
     df["latitude"] = pd.to_numeric(df["latitude"], errors="coerce")
     df["longitude"] = pd.to_numeric(df["longitude"], errors="coerce")
     df = df.dropna(subset=["latitude", "longitude"])
+    df = df[df.latitude.between(-90,90) & df.longitude.between(-180,180)].copy()
     # Confidence bucket
     if "confidence" in df.columns:
         df["conf_bucket"] = df["confidence"].apply(confidence_to_bucket)
@@ -454,6 +470,8 @@ def build_map(
     centre_lat: float | None = None,
     centre_lon: float | None = None,
     zoom: int = 4,
+    local_radius_km: float | None = None,
+    color_clusters: bool = False,
 ) -> folium.Map:
     # Use caller-supplied centre/zoom (from demo region), else derive from data
     if centre_lat is None:
@@ -468,12 +486,23 @@ def build_map(
         control_scale=True,
     )
 
+    if local_radius_km is not None:
+        folium.Circle([centre_lat, centre_lon], radius=local_radius_km * 1000,
+                      color="#3388ff", fill=True, fill_opacity=0.08,
+                      tooltip=f"Monitoring radius: {local_radius_km} km").add_to(m)
+        folium.Marker([centre_lat, centre_lon], tooltip="Monitoring centre",
+                      icon=folium.Icon(color="blue")).add_to(m)
+        delta = local_radius_km / 111.0
+        dlon = delta / max(0.01, math.cos(math.radians(centre_lat)))
+        m.fit_bounds([[max(-85, centre_lat-delta), centre_lon-dlon],
+                      [min(85, centre_lat+delta), centre_lon+dlon]])
+
     # Cluster / individual markers
     for idx, row in df.iterrows():
         lat = float(row["latitude"])
         lon = float(row["longitude"])
         bucket = row.get("conf_bucket", "unknown")
-        colour = confidence_colour(bucket)
+        colour = ("#ff7925" if row["cluster_id"] >= 0 else "#94a3b8") if color_clusters and "cluster_id" in row else confidence_colour(bucket)
         radius = 6
 
         frp_val = _na(row.get("frp"))
@@ -491,11 +520,14 @@ def build_map(
             f"<div style='font-family:sans-serif;font-size:13px;min-width:180px'>"
             f"<b style='color:#ff6b35'>Hotspot #{idx}</b><br>"
             f"<b>Lat / Lon:</b> {lat:.4f}, {lon:.4f}<br>"
-            f"<b>Date:</b> {_na(row.get('acq_date'))}<br>"
+            f"<b>Date:</b> {str(_na(row.get('acq_date')))[:10]}<br>"
+            f"<b>Time:</b> {format_time(row.get('acq_time'))}<br>"
             f"<b>Satellite:</b> {_na(row.get('satellite'))}<br>"
             f"<b>Instrument:</b> {_na(row.get('instrument'))}<br>"
-            f"<b>Confidence:</b> {_na(row.get('confidence'))}<br>"
+            f"<b>Confidence:</b> {bucket.title()}<br>"
+            + (f"<b>ML cluster:</b> {int(row['cluster_id'])+1 if row['cluster_id']>=0 else 'Unclustered'}<br>" if "cluster_id" in row else "") +
             f"<b>FRP:</b> {_na(row.get('frp'))} MW<br>"
+            + (f"<b>Distance:</b> {row['distance_km']:.2f} km<br>" if "distance_km" in row else "") +
             f"</div>"
         )
 
@@ -526,6 +558,8 @@ def build_map(
         <span style="color:#8b949e">●</span> Unknown
     </div>
     """
+    if color_clusters and "cluster_id" in df.columns:
+        legend_html = "<div style='position:fixed;bottom:30px;left:30px;z-index:1000;background:#161b22;color:white;padding:10px;border-radius:8px'>Orange = clustered observations; gray = unclustered. Click for cluster ID.</div>"
     m.get_root().html.add_child(folium.Element(legend_html))
 
     return m
@@ -535,11 +569,88 @@ def build_map(
 # Sidebar
 # ─────────────────────────────────────────────────────────────────────────────
 
+CITY_DB = {"San Francisco": (37.7749,-122.4194), "Santa Rosa": (38.4404,-122.7141), "Timber Cove": (38.55,-123.30), "Los Angeles": (34.0522,-118.2437), "Sacramento": (38.5816,-121.4944), "San Diego": (32.7157,-117.1611), "San Jose": (37.3382,-121.8863), "Oakland": (37.8044,-122.2712), "Santa Cruz": (36.9741,-122.0308), "Chico": (39.7285,-121.8375), "Redding": (40.5865,-122.3917), "Fresno": (36.7378,-119.7871)}
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def search_city(query):
+    q = query.split(',')[0].strip()
+    for name, (lat,lon) in CITY_DB.items():
+        if name.casefold()==q.casefold() and (',' not in query or query.split(',')[1].strip().casefold() in ('ca','california','usa','united states')):
+            return [dict(name=name,admin1='California',country='United States',latitude=lat,longitude=lon)]
+    params = urlencode({"name": q, "count": 10, "language": "en", "format": "json"})
+    with urlopen("https://geocoding-api.open-meteo.com/v1/search?" + params, timeout=8) as response:
+        return json.load(response).get("results", [])
+
+@st.cache_data(ttl=900, max_entries=64, show_spinner=False)
+def load_recent(key, source, days):
+    if not re.fullmatch(r'[a-fA-F0-9]{32}',key):
+        raise ValueError('Invalid MAP KEY format')
+    # One request supports at most five calendar days. Split a seven-day request.
+    today = datetime.now(timezone.utc).date()
+    start = today - timedelta(days=days-1)
+    frames=[]
+    for offset in range(0,days,5):
+        count=min(5,days-offset)
+        date=start+timedelta(days=offset)
+        url=f'https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/{source}/-125,24,-66,50/{count}/{date}'
+        with urlopen(url,timeout=35) as response:
+            frame=pd.read_csv(BytesIO(response.read()),low_memory=False)
+        if not {'latitude','longitude','acq_date'}.issubset(frame.columns):
+            raise ValueError('NASA did not return valid CSV')
+        frames.append(frame)
+    return prepare_data(pd.concat(frames,ignore_index=True).drop_duplicates().reset_index(drop=True))
+
+def configured_nasa_key():
+    key = os.environ.get('NASA_MAP_KEY', '').strip()
+    if not key:
+        try:
+            key = str(st.secrets.get('NASA_MAP_KEY', '')).strip()
+        except (FileNotFoundError, KeyError):
+            pass
+    return key if re.fullmatch(r'[a-fA-F0-9]{32}', key) else ''
+
+
+def choose_data():
+    st.sidebar.markdown('### Satellite data')
+    server_key = configured_nasa_key()
+    mode=st.sidebar.radio('Data source',['Historical sample','Recent NASA FIRMS','Upload NASA CSV'], index=1 if server_key else 0)
+    if mode=='Historical sample':
+        return load_data(DATA_PATH), 'Historical sample: August 2026'
+    if mode=='Upload NASA CSV':
+        upload=st.sidebar.file_uploader('NASA FIRMS CSV',type=['csv'])
+        if upload is None: st.info('Upload a NASA FIRMS CSV to continue.'); st.stop()
+        try: return prepare_data(pd.read_csv(upload)), 'Uploaded CSV'
+        except Exception: st.error('Could not read the CSV.'); st.stop()
+    if server_key:
+        key = server_key
+        st.sidebar.caption('NASA access configured securely on the server. No personal key required.')
+    else:
+        key=st.sidebar.text_input('NASA MAP KEY',type='password').strip()
+    source=st.sidebar.selectbox('Satellite source',['VIIRS_NOAA20_NRT','VIIRS_NOAA21_NRT','VIIRS_SNPP_NRT','MODIS_NRT'])
+    days=st.sidebar.selectbox('Recent calendar days (UTC)',[1,2,3,5,7],index=2)
+    sig=(source,days,datetime.now(timezone.utc).date())
+    st.sidebar.caption('Recent data covers the contiguous United States. Select a new source or period and click Load data.')
+    requested = st.sidebar.button('Load data',type='primary')
+    initial = server_key and 'recent_frame' not in st.session_state and not st.session_state.get('recent_auto_attempted', False)
+    if requested or initial:
+        st.session_state['recent_auto_attempted'] = True
+        st.session_state.pop('recent_frame',None)
+        if not key: st.sidebar.error('Enter your MAP KEY.'); st.stop()
+        try:
+            with st.spinner('Retrieving NASA observations…'):
+                st.session_state['recent_frame']=load_recent(key,source,days)
+                st.session_state['recent_sig']=sig
+        except Exception:
+            st.error('NASA request failed. Check the MAP KEY, internet connection, or try fewer days. No historical data substituted. You can select Historical sample to explore the offline demo.'); st.stop()
+    if 'recent_frame' not in st.session_state or st.session_state.get('recent_sig')!=sig:
+        st.info('Click Load data to retrieve the selected observations.'); st.stop()
+    return st.session_state['recent_frame'], f'Recent NASA FIRMS: {source}, {days} UTC calendar days (contiguous US)'
+
 def render_sidebar(df: pd.DataFrame):
     st.sidebar.markdown(
         "<div style='padding:8px 0 16px'>"
         "<span style='font-size:28px'>🔥</span> "
-        "<span style='font-size:20px;font-weight:700;color:#e6edf3'>PYRO</span><br>"
+        "<span style='font-size:20px;font-weight:700;color:#e6edf3'>PYRO Watch</span><br>"
         "<span style='font-size:11px;color:#8b949e;letter-spacing:0.05em'>"
         "WILDFIRE SITUATIONAL AWARENESS</span>"
         "</div>",
@@ -560,21 +671,71 @@ def render_sidebar(df: pd.DataFrame):
     filters: dict = {}
 
     # ── Demo region selector ──────────────────────────────────────────────────
-    st.sidebar.markdown("### 📍 Demo Region")
-    region_names = list(DEMO_REGIONS.keys())
+    st.sidebar.markdown("### 📍 Monitoring location")
+    region_names = list(DEMO_REGIONS.keys()) + ["Custom location"]
     selected_region = st.sidebar.selectbox(
         "Focus map on", region_names, index=0, key="demo_region"
     )
     filters["demo_region"] = selected_region
+    if selected_region == "Custom location":
+        query = st.sidebar.text_input("Search city", placeholder="San Francisco")
+        if st.sidebar.button("Find Location", type="primary"):
+            st.session_state["city_results"] = []
+            if len(query.strip()) < 3:
+                st.sidebar.warning("Enter at least 3 characters.")
+            else:
+                try:
+                    st.session_state["city_results"] = search_city(query.strip())
+                    if len(st.session_state["city_results"]) == 1:
+                        city = st.session_state["city_results"][0]
+                        if -85 <= float(city["latitude"]) <= 85:
+                            st.session_state["watch_lat"] = float(city["latitude"])
+                            st.session_state["watch_lon"] = float(city["longitude"])
+                            st.session_state["city_location"] = (float(city["latitude"]), float(city["longitude"]), ", ".join(str(city[k]) for k in ("name", "admin1", "country") if city.get(k)))
+                    if not st.session_state["city_results"]:
+                        st.sidebar.warning("No matching cities. Try another name or enter coordinates.")
+                except Exception:
+                    st.sidebar.warning("City search unavailable. Enter coordinates manually.")
+        results = st.session_state.get("city_results", [])
+        if results:
+            def city_label(i):
+                r = results[i]
+                return ", ".join(str(r[k]) for k in ("name", "admin1", "country") if r.get(k))
+            choice = st.sidebar.selectbox("Matching cities", range(len(results)), format_func=city_label)
+            if st.sidebar.button("Use selected city"):
+                r = results[choice]
+                if -85 <= float(r["latitude"]) <= 85:
+                    st.session_state["watch_lat"] = float(r["latitude"])
+                    st.session_state["watch_lon"] = float(r["longitude"])
+                    st.session_state["city_location"] = (float(r["latitude"]), float(r["longitude"]), city_label(choice))
+                else:
+                    st.sidebar.warning("Location outside supported map latitude.")
+        st.sidebar.caption("California city presets work offline; other cities use Open-Meteo / GeoNames.")
+        st.session_state.setdefault("watch_lat", 38.55)
+        st.session_state.setdefault("watch_lon", -123.30)
+        lat = st.sidebar.number_input("Latitude", -85.0, 85.0, step=0.01, format="%.5f", key="watch_lat")
+        lon = st.sidebar.number_input("Longitude", -180.0, 180.0, step=0.01, format="%.5f", key="watch_lon")
+        radius = st.sidebar.slider("Monitoring radius (km)", 5, 100, 25, step=5)
+        chosen = st.session_state.get("city_location")
+        label = chosen[2] if chosen and abs(chosen[0]-lat)<1e-7 and abs(chosen[1]-lon)<1e-7 else f"Custom location ({lat:.4f}, {lon:.4f})"
+        filters["local_region"] = {"label": label, "lat": lat, "lon": lon, "zoom": 10, "radius": radius}
+
 
     st.sidebar.markdown("### Filters")
+    if "daynight" in df.columns:
+        filters["daynight"] = st.sidebar.multiselect("Day / Night",["D","N"],default=["D","N"],format_func=lambda v: {"D":"Day","N":"Night"}[v])
+    if "frp" in df.columns:
+        maxfrp = pd.to_numeric(df["frp"],errors="coerce").max()
+        if pd.notna(maxfrp) and maxfrp>0:
+            filters["min_frp"] = st.sidebar.number_input("Minimum FRP (MW)",min_value=0.0,value=0.0,step=1.0)
+
 
     # ── Satellite / Instrument ────────────────────────────────────────────────
     if "satellite" in df.columns:
         sats = sorted(df["satellite"].dropna().unique().tolist())
         if sats:
             selected_sats = st.sidebar.multiselect(
-                "Satellite", sats, default=sats, key="filter_sat"
+                "Satellite", sats, default=sats, key="filter_sat_"+str(sats)
             )
             filters["satellite"] = selected_sats
 
@@ -582,7 +743,7 @@ def render_sidebar(df: pd.DataFrame):
         insts = sorted(df["instrument"].dropna().unique().tolist())
         if insts:
             selected_insts = st.sidebar.multiselect(
-                "Instrument", insts, default=insts, key="filter_inst"
+                "Instrument", insts, default=insts, key="filter_inst_"+str(insts)
             )
             filters["instrument"] = selected_insts
 
@@ -596,7 +757,7 @@ def render_sidebar(df: pd.DataFrame):
             "Confidence level",
             buckets_present,
             default=buckets_present,
-            key="filter_conf",
+            key="filter_conf_"+str(buckets_present),
         )
         filters["conf_bucket"] = selected_buckets
 
@@ -610,7 +771,7 @@ def render_sidebar(df: pd.DataFrame):
                 value=(min_date, max_date),
                 min_value=min_date,
                 max_value=max_date,
-                key="filter_date",
+                key=f"filter_date_{min_date}_{max_date}",
             )
             filters["date_range"] = date_range
 
@@ -627,8 +788,8 @@ def render_sidebar(df: pd.DataFrame):
     )
     st.sidebar.markdown(
         "<div style='font-size:11px;color:#484f58;margin-top:16px;text-align:center'>"
-        "IBM AI Builders Challenge · August 2026<br>"
-        "Advance Space Exploration with AI"
+        "PYRO Watch<br>"
+        "Wildfire research prototype"
         "</div>",
         unsafe_allow_html=True,
     )
@@ -636,13 +797,25 @@ def render_sidebar(df: pd.DataFrame):
     return filters
 
 
+def haversine_km(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return 6371.0088 * 2 * math.asin(math.sqrt(min(1.0, max(0.0, a))))
+
+
 def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
     dff = df.copy()
-    if "satellite" in filters and filters["satellite"]:
+    if "daynight" in filters:
+        dff=dff[dff["daynight"].isin(filters["daynight"])]
+    if filters.get("min_frp",0)>0:
+        dff=dff[pd.to_numeric(dff["frp"],errors="coerce")>=filters["min_frp"]]
+    if "satellite" in filters:
         dff = dff[dff["satellite"].isin(filters["satellite"])]
-    if "instrument" in filters and filters["instrument"]:
+    if "instrument" in filters:
         dff = dff[dff["instrument"].isin(filters["instrument"])]
-    if "conf_bucket" in filters and filters["conf_bucket"]:
+    if "conf_bucket" in filters:
         dff = dff[dff["conf_bucket"].isin(filters["conf_bucket"])]
     if "date_range" in filters:
         dr = filters["date_range"]
@@ -650,9 +823,14 @@ def apply_filters(df: pd.DataFrame, filters: dict) -> pd.DataFrame:
             start, end = dr
             mask = (dff["acq_date"].dt.date >= start) & (dff["acq_date"].dt.date <= end)
             dff = dff[mask]
+    if "local_region" in filters:
+        r = filters["local_region"]
+        dff["distance_km"] = [haversine_km(r["lat"], r["lon"], lat, lon)
+                              for lat, lon in zip(dff["latitude"], dff["longitude"])]
+        return dff[dff["distance_km"] <= r["radius"]].sort_values("distance_km")
     # ── Spatial filter for demo region ────────────────────────────────────────
     region_name = filters.get("demo_region", "United States")
-    region = DEMO_REGIONS.get(region_name, DEMO_REGIONS["United States"])
+    region = filters.get("local_region") or DEMO_REGIONS.get(region_name, DEMO_REGIONS["United States"])
     lat_min, lat_max, lon_min, lon_max = region["bbox"]
     dff = dff[
         (dff["latitude"] >= lat_min) & (dff["latitude"] <= lat_max) &
@@ -722,7 +900,7 @@ def render_data_fields(row: pd.Series):
         ("acq_time", "Acquisition Time (UTC)"),
         ("_satellite_display", "Satellite", sat_display),
         ("instrument", "Instrument"),
-        ("confidence", "Confidence"),
+        ("conf_bucket", "Confidence"),
         (bright_fire_key, bright_fire_label),
         (bright_bg_key, bright_bg_label),
         ("frp", "Fire Radiative Power (MW)"),
@@ -783,12 +961,12 @@ def main():
     with col_title:
         st.markdown(
             "<h1 style='margin:0;font-size:36px;font-weight:800;color:#e6edf3'>"
-            "PYRO"
+            "PYRO Watch"
             "<span style='font-size:16px;font-weight:400;color:#8b949e;margin-left:12px'>"
             "AI-Powered Wildfire Situational Awareness"
             "</span></h1>"
             "<div style='font-size:12px;color:#484f58;margin-top:4px'>"
-            "IBM AI Builders Challenge · August 2026 · Advance Space Exploration with AI"
+            "PYRO Watch · Research prototype"
             "</div>",
             unsafe_allow_html=True,
         )
@@ -819,13 +997,15 @@ def main():
         )
         return
 
-    with st.spinner("Loading NASA FIRMS data …"):
-        df = load_data(DATA_PATH)
+    df, data_label = choose_data()
 
     # ── Sidebar filters ───────────────────────────────────────────────────────
     filters = render_sidebar(df)
     dff = apply_filters(df, filters)
 
+    st.info(data_label + ". Satellite observations may be delayed. No detections does not mean no fire.")
+    if "acq_date" in df and df["acq_date"].notna().any():
+        st.caption(f"Actual observations: {df['acq_date'].min():%Y-%m-%d} to {df['acq_date'].max():%Y-%m-%d} UTC")
     # ── Summary metrics ───────────────────────────────────────────────────────
     m1, m2, m3, m4, m5 = st.columns(5)
     with m1:
@@ -851,7 +1031,13 @@ def main():
 
     # ── Resolve demo region for map centre/zoom ───────────────────────────────
     region_name = filters.get("demo_region", "United States")
-    region = DEMO_REGIONS.get(region_name, DEMO_REGIONS["United States"])
+    region = filters.get("local_region") or DEMO_REGIONS.get(region_name, DEMO_REGIONS["United States"])
+
+    with st.sidebar.expander("Machine Learning", expanded=False):
+        st.caption("DBSCAN groups spatial observations, not confirmed fires.")
+        eps = st.slider("Neighborhood distance (km)", 1, 20, 5, key="ml_eps")
+        minimum = st.slider("Minimum observations per cluster", 2, 10, 3, key="ml_min")
+        color_clusters = st.checkbox("Color map by ML membership", value=False, key="ml_color")
 
     if dff.empty:
         # Still render the map centred on the selected region with no markers,
@@ -866,24 +1052,32 @@ def main():
             centre_lat=region["lat"],
             centre_lon=region["lon"],
             zoom=region["zoom"],
+            local_radius_km=region.get("radius"),
         )
         st_folium(empty_map, height=400, use_container_width=True, returned_objects=[])
         return
+
+    dff, cluster_summary = analyze(dff, eps, minimum, centre=region if region.get("radius") else None, radius=region.get("radius"))
+    a,b,c = st.columns(3)
+    a.metric("Spatial clusters", len(cluster_summary))
+    b.metric("Clustered observations", int((dff.cluster_id >= 0).sum()))
+    c.metric("Unclustered observations", int((dff.cluster_id < 0).sum()))
+    st.caption("DBSCAN groups nearby observations across selected dates; clusters are not confirmed fires.")
 
     # ── Main layout: map + inspector ─────────────────────────────────────────
     map_col, inspect_col = st.columns([6, 4], gap="large")
 
     with map_col:
         st.markdown(
-            f"<h3 style='margin-top:0'>🗺 Active Fire Detections — {region['label']}</h3>"
+            f"<h3 style='margin-top:0'>🗺 Satellite Thermal Detections — {escape(region['label'])}</h3>"
             "<div style='font-size:12px;color:#8b949e;margin-bottom:8px'>"
-            "Click any marker for a quick summary · Use the inspector on the right for full analysis"
+            "Click a thermal marker to update the inspector. Use the selector for overlapping points."
             "</div>",
             unsafe_allow_html=True,
         )
         st.markdown(
             "<div class='source-badge'>"
-            "🛰 Data source: NASA FIRMS — VIIRS NOAA-20 &nbsp;|&nbsp; "
+            "🛰 Data source: NASA FIRMS &nbsp;|&nbsp; "
             "Real satellite observations — no simulated fire detections."
             "</div>",
             unsafe_allow_html=True,
@@ -907,39 +1101,80 @@ def main():
         selected_idx = st.session_state.get("selected_idx")
         fire_map = build_map(
             dff.head(5000),
-            selected_idx=selected_idx,
+            selected_idx=None,
             centre_lat=region["lat"],
             centre_lon=region["lon"],
             zoom=region["zoom"],
+            local_radius_km=region.get("radius"),
+            color_clusters=color_clusters,
         )
-        st_folium(fire_map, height=520, use_container_width=True, returned_objects=[])
+        event = st_folium(fire_map, height=680, use_container_width=True,
+                          key="thermal_map", returned_objects=["last_object_clicked"])
+        clicked = (event or {}).get("last_object_clicked")
+        # Match only actual thermal marker coordinates, not the centre marker.
+        signature = (str(data_label), str(region['label']), tuple(dff.index),
+                     str(dff.acq_date.min()), str(dff.acq_date.max()))
+        if st.session_state.get("selection_signature") != signature:
+            st.session_state["selection_signature"] = signature
+            st.session_state["selected_idx"] = dff.index[0]
+            st.session_state["last_map_click"] = None
+            st.session_state.pop("inspector_choice", None)
+        if clicked and clicked != st.session_state.get("last_map_click"):
+            st.session_state["last_map_click"] = clicked
+            matches = dff[(dff.latitude.sub(clicked['lat']).abs() < 1e-6) &
+                          (dff.longitude.sub(clicked['lng']).abs() < 1e-6)]
+            if not matches.empty:
+                st.session_state["selected_idx"] = matches.index[0]
+                st.session_state["inspector_choice"] = matches.index[0]
 
     with inspect_col:
         st.markdown(
             "<h3 style='margin-top:0'>🔍 Hotspot Inspector</h3>",
             unsafe_allow_html=True,
         )
-        # Row selector
-        max_idx = len(dff) - 1
         display_indices = dff.index.tolist()
-
-        # Provide a simple numeric selector (0 … N-1 position in filtered frame)
-        position = st.number_input(
-            f"Select detection (0 – {max_idx})",
-            min_value=0,
-            max_value=max_idx,
-            value=0,
-            step=1,
-            key="position_input",
-        )
-        selected_row_idx = display_indices[position]
+        selected_row_idx = st.selectbox("Select observation", display_indices,
+            index=display_indices.index(st.session_state.get("selected_idx")) if st.session_state.get("selected_idx") in display_indices else 0,
+            format_func=lambda i: f"#{i} · {dff.loc[i, 'acq_date']:%Y-%m-%d}",
+            key="inspector_choice")
         st.session_state["selected_idx"] = selected_row_idx
         selected_row = dff.loc[selected_row_idx]
 
+        if "distance_km" in selected_row:
+            st.metric("Distance from monitoring centre", f"{selected_row['distance_km']:.2f} km")
+        st.caption(f"ML cluster: {int(selected_row.cluster_id)+1}" if selected_row.cluster_id >= 0 else "Unclustered observation")
         render_data_fields(selected_row)
 
         st.markdown("---")
-        render_intelligence_panel(selected_row, selected_row_idx)
+        with st.expander("Scientific interpretation", expanded=False):
+            render_intelligence_panel(selected_row, selected_row_idx)
+
+    st.subheader("Temporal analysis")
+    st.caption("Daily observation count and peak FRP; not fire growth or a continuous measurement.")
+    scope = dff
+    if selected_row.cluster_id >= 0 and st.checkbox("Selected cluster only", value=True):
+        scope = dff[dff.cluster_id == selected_row.cluster_id]
+    daily = scope.assign(day=pd.to_datetime(scope.acq_date).dt.date,
+                         numeric_frp=pd.to_numeric(scope.frp, errors="coerce")).groupby("day").agg(
+                         observations=("latitude", "size"), peak_frp=("numeric_frp", "max"))
+    a,b = st.columns(2)
+    a.caption("Observations per observed day")
+    days = [str(day) for day in daily.index]
+    counts = go.Figure(go.Bar(x=days, y=daily.observations.tolist(), marker_color="#ff7925"))
+    peaks = go.Figure(go.Scatter(x=days, y=daily.peak_frp.tolist(), mode="markers", marker=dict(color="#60a5fa", size=10)))
+    for fig in (counts, peaks):
+        fig.update_layout(template="plotly_dark", paper_bgcolor="#0d1117", plot_bgcolor="#0d1117", height=260, margin=dict(l=40,r=15,t=15,b=45), xaxis=dict(type="category", title="Observation date (UTC)"))
+    counts.update_yaxes(rangemode="tozero", dtick=1)
+    peaks.update_yaxes(rangemode="tozero")
+    a.plotly_chart(counts, use_container_width=True, key="daily_counts")
+    b.caption("Daily peak FRP (MW)")
+    b.plotly_chart(peaks, use_container_width=True, key="daily_peaks")
+    with st.expander("Cluster summary and experimental screening priority"):
+        if cluster_summary.empty:
+            st.info("No dense groups at these settings.")
+        else:
+            st.dataframe(cluster_summary.dropna(axis=1, how="all"), use_container_width=True, hide_index=True)
+        st.caption("Experimental screening priority (0–100): 60% proximity relative to radius, 40% peak FRP capped at 50 MW. Weights and cap are illustrative, not calibrated against confirmed incidents or community impacts. Not a probability, validated risk score, or emergency recommendation.")
 
     st.markdown("---")
 
@@ -947,7 +1182,7 @@ def main():
     with st.expander("📋 View all filtered detections (table)", expanded=False):
         display_cols = [
             c for c in [
-                "latitude", "longitude", "acq_date", "acq_time",
+                "latitude", "longitude", "distance_km", "acq_date", "acq_time",
                 "satellite", "instrument", "confidence",
                 "brightness", "bright_t31",   # MODIS
                 "bright_ti4", "bright_ti5",    # VIIRS
@@ -977,7 +1212,6 @@ def main():
             "low": "#d29922",
             "unknown": "#8b949e",
         }
-        import plotly.graph_objects as go
 
         fig = go.Figure(
             go.Bar(
@@ -1004,9 +1238,9 @@ def main():
     st.markdown(
         "<div style='text-align:center;margin-top:32px;padding-top:16px;"
         "border-top:1px solid #30363d;font-size:12px;color:#484f58'>"
-        "PYRO · IBM AI Builders Challenge August 2026 · Advance Space Exploration with AI<br>"
+        "PYRO · PYRO Watch · Research prototype<br>"
         "Data source: <a href='https://firms.modaps.eosdis.nasa.gov' style='color:#58a6ff'>"
-        "NASA FIRMS — VIIRS NOAA-20 · Fire Information for Resource Management System</a>"
+        "NASA FIRMS · Fire Information for Resource Management System</a>"
         " &nbsp;|&nbsp; Real satellite observations — no simulated fire detections.<br><br>"
         "<b style='color:#d29922'>⚠️ DISCLAIMER:</b> "
         "<span style='color:#8b949e'>"

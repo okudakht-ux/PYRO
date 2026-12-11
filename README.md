@@ -96,3 +96,15 @@ Operated by NASA's Earth Science Data and Information System (ESDIS).
 ## IBM AI Builders Challenge
 
 PYRO demonstrates how AI and space-based Earth observation can work together to deliver faster, clearer, and more actionable wildfire intelligence — a direct application of NASA satellite infrastructure in service of public safety and planetary stewardship.
+
+## PYRO Watch Stage 3 (December 2026)
+Adds DBSCAN spatial clustering using haversine distances, adjustable neighborhood and minimum samples, cluster-colored map, and an experimental proximity/peak-FRP screening priority for radius searches. Clusters are observations across the selected dates, not confirmed fire incidents. The score is not validated and is not a forecast. Previous NASA data access and filters are retained. Install dependencies with `python3 -m pip install -r requirements.txt`. No API key is bundled. IBM Bob was not used for these changes; disclose actual tool usage.
+
+## Stage 4
+Map-first layout, sidebar DBSCAN controls, marker-coordinate selection for the inspector, compact cluster summary and daily count / peak FRP charts. Repeated observations and clusters do not establish a confirmed fire or growth rate. Overlapping markers can be selected manually. Browser interaction requires local verification.
+
+### Stage 4.1
+Presentation-only refinements: one collapsible ML settings group, city label when coordinates match selected city, actual UTC acquisition time in marker popup, taller map, daily categorical charts (FRP points, no interpolated line), and clearer experimental screening disclaimer. DBSCAN and screening formula unchanged. Browser and live API regression tests remain necessary.
+
+## Stage 4.3 — hosted access
+For Streamlit Community Cloud, select app.py as the entry point and set `NASA_MAP_KEY = "YOUR_NEW_KEY"` in the app's private Secrets settings. Do not commit secrets.toml. A local environment variable NASA_MAP_KEY also works. With a configured key, the recent mode is selected and initial data loads automatically; without one, historical data is the default and manual key entry is available. Successful NASA responses are cached for 15 minutes across sessions (not a hard rate limiter). Public deployment and live requests require verification. The bundled offline sample is from August 2026, not December.
